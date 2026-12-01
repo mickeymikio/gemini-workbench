@@ -167,8 +167,30 @@ async def execute_run(
                                     {"kind": "failure", "payload": fl.model_dump()},
                                 )
                             print(f"  -> FAIL {r.code}: {fl.reason_ja}", flush=True)
+                    except Exception as exc:
+                        fb_dep = date.fromordinal(today.toordinal() + 60)
+                        fb_ret = date.fromordinal(fb_dep.toordinal() + r.stay_nights[1])
+                        route_best_dates.setdefault(r.code, (fb_dep.isoformat(), fb_ret.isoformat()))
+                        cat = "timeout" if "timeout" in str(exc).lower() else "parse_error"
+                        fl = FetchFailure(
+                            source_site="Google Flights",
+                            route_code=r.code,
+                            category=cat,
+                            reason_ja=f"Google Flights 取得中に予期しないエラー（{type(exc).__name__}）",
+                        )
+                        failures.append(fl)
+                        if checkpoint_file is not None:
+                            append_checkpoint(
+                                checkpoint_file,
+                                today,
+                                {"kind": "failure", "payload": fl.model_dump()},
+                            )
+                        print(f"  -> FAIL {r.code}: {fl.reason_ja}", flush=True)
                     finally:
-                        await ctx.close()
+                        try:
+                            await ctx.close()
+                        except Exception:
+                            pass
 
             for i, r in enumerate(routes):
                 await _gf_worker(i, r)
@@ -230,17 +252,25 @@ async def execute_run(
                         date.fromordinal(today.toordinal() + 60 + r.stay_nights[1]).isoformat(),
                     )
 
-                    if site_name in ("KAYAK", "Cheapflights", "momondo"):
-                        async with r9_family_lock:
+                    try:
+                        if site_name in ("KAYAK", "Cheapflights", "momondo"):
+                            async with r9_family_lock:
+                                if idx > 0:
+                                    await asyncio.sleep(random.uniform(1.4, 2.5))
+                                print(f"[{site_name}] Checking {r.code} ({dep_s}..{ret_s})...", flush=True)
+                                res = await check_route_secondary_site(ctx, site_name, r, dep_s, ret_s)
+                        else:
                             if idx > 0:
-                                await asyncio.sleep(random.uniform(1.4, 2.5))
+                                await asyncio.sleep(random.uniform(1.0, 1.8))
                             print(f"[{site_name}] Checking {r.code} ({dep_s}..{ret_s})...", flush=True)
                             res = await check_route_secondary_site(ctx, site_name, r, dep_s, ret_s)
-                    else:
-                        if idx > 0:
-                            await asyncio.sleep(random.uniform(1.0, 1.8))
-                        print(f"[{site_name}] Checking {r.code} ({dep_s}..{ret_s})...", flush=True)
-                        res = await check_route_secondary_site(ctx, site_name, r, dep_s, ret_s)
+                    except Exception as exc:
+                        res = FetchFailure(
+                            source_site=site_name,
+                            route_code=r.code,
+                            category="timeout" if "timeout" in str(exc).lower() else "parse_error",
+                            reason_ja=f"通信／画面取得エラー（{type(exc).__name__}）",
+                        )
 
                     if isinstance(res, FlightObservation):
                         consecutive_blocks = 0
@@ -273,7 +303,10 @@ async def execute_run(
                         else:
                             consecutive_blocks = 0
             finally:
-                await ctx.close()
+                try:
+                    await ctx.close()
+                except Exception:
+                    pass
 
         # Run secondary site lanes with concurrency 2
         sec_sem = asyncio.Semaphore(max(1, concurrency))
@@ -361,6 +394,11 @@ def parse_args(argv: Sequence[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: Sequence[str] | None = None) -> int:
+    if hasattr(sys.stdout, "reconfigure"):
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+    if hasattr(sys.stderr, "reconfigure"):
+        sys.stderr.reconfigure(encoding="utf-8", errors="replace")  # type: ignore[union-attr]
+
     args = parse_args(argv)
 
     if args.routes:
@@ -446,9 +484,12 @@ def main(argv: Sequence[str] | None = None) -> int:
             )
 
     if args.save_parquet:
-        pq = save_observations_parquet(observations, today)
-        if pq:
-            print(f"[flight_deals] Archived Parquet partition: {pq}", flush=True)
+        try:
+            pq = save_observations_parquet(observations, today)
+            if pq:
+                print(f"[flight_deals] Archived Parquet partition: {pq}", flush=True)
+        except Exception as exc:
+            print(f"[flight_deals] Warning: Parquet archive skipped ({type(exc).__name__}: {exc})", flush=True)
 
     return 0
 

@@ -354,4 +354,7 @@ async def check_route_secondary_site(
             attempted_url=url,
         )
     finally:
-        await page.close()
+        try:
+            await page.close()
+        except Exception:
+            pass

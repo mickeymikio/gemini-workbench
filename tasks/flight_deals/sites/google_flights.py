@@ -194,6 +194,7 @@ async def discover_cheapest_dates_6m(
     raw_rpc_chunks: list[str] = []
 
     page = await context.new_page()  # type: ignore[attr-defined]
+    pending_rpc_tasks: set[asyncio.Task[None]] = set()
 
     async def _capture_rpc(resp: object) -> None:
         r_url = getattr(resp, "url", "")
@@ -204,7 +205,15 @@ async def discover_cheapest_dates_6m(
             except Exception:
                 pass
 
-    page.on("response", lambda r: asyncio.ensure_future(_capture_rpc(r)))
+    def _on_response(resp: object) -> None:
+        try:
+            task = asyncio.create_task(_capture_rpc(resp))
+        except RuntimeError:
+            return
+        pending_rpc_tasks.add(task)
+        task.add_done_callback(pending_rpc_tasks.discard)
+
+    page.on("response", _on_response)
 
     try:
         # Three 60-day windows cover [today+7 .. today+180] completely:
@@ -220,27 +229,39 @@ async def discover_cheapest_dates_6m(
             url = build_google_flights_url(
                 route.origin, route.dest, seed_dep.isoformat(), seed_ret.isoformat()
             )
-            await page.goto(url, wait_until="domcontentloaded", timeout=25_000)
-            if idx == 0:
-                await dismiss_google_cookie_consent_if_present(page)
-            graph_btn = page.get_by_role("button", name=re.compile("料金グラフ"))
             try:
-                await graph_btn.first.wait_for(state="visible", timeout=6_000)
-            except Exception:
-                await page.wait_for_timeout(2000)
-
-            if await graph_btn.count() > 0:
+                await page.goto(url, wait_until="domcontentloaded", timeout=25_000)
+                if idx == 0:
+                    await dismiss_google_cookie_consent_if_present(page)
+                graph_btn = page.get_by_role("button", name=re.compile("料金グラフ"))
                 try:
-                    async with page.expect_response(
-                        lambda r: "GetCalendarGraph" in r.url, timeout=5_000
-                    ) as resp_info:
-                        await graph_btn.first.click(timeout=2_500)
-                    cal_resp = await resp_info.value
-                    raw_rpc_chunks.append(await cal_resp.text())
+                    await graph_btn.first.wait_for(state="visible", timeout=6_000)
                 except Exception:
-                    await page.wait_for_timeout(1200)
+                    await page.wait_for_timeout(2000)
+
+                if await graph_btn.count() > 0:
+                    try:
+                        async with page.expect_response(
+                            lambda r: "GetCalendarGraph" in r.url, timeout=5_000
+                        ) as resp_info:
+                            await graph_btn.first.click(timeout=2_500)
+                        cal_resp = await resp_info.value
+                        raw_rpc_chunks.append(await cal_resp.text())
+                    except Exception:
+                        await page.wait_for_timeout(1200)
+            except Exception:
+                # Never let a transient 1-window timeout/network reset abort the route or entire run.
+                continue
     finally:
-        await page.close()
+        if pending_rpc_tasks:
+            for t in list(pending_rpc_tasks):
+                if not t.done():
+                    t.cancel()
+            await asyncio.gather(*list(pending_rpc_tasks), return_exceptions=True)
+        try:
+            await page.close()
+        except Exception:
+            pass
 
     for chunk in raw_rpc_chunks:
         for dep_s, ret_s, price_s in _CALENDAR_PAIR_RE.findall(chunk):
@@ -480,7 +501,10 @@ async def verify_google_flights_dates(
             attempted_url=search_url,
         )
     finally:
-        await page.close()
+        try:
+            await page.close()
+        except Exception:
+            pass
 
 
 async def check_route_google_flights(

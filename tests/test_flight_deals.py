@@ -422,6 +422,54 @@ class TestCheckpointAndReporter(unittest.TestCase):
                 srv.shutdown()
                 srv.server_close()
 
+    def test_discover_cheapest_dates_survives_goto_timeout(self) -> None:
+        import asyncio
+        from tasks.flight_deals.sites.google_flights import discover_cheapest_dates_6m
+
+        class _FakeGraphLocator:
+            @property
+            def first(self) -> "_FakeGraphLocator":
+                return self
+
+            async def wait_for(self, **_: object) -> None:
+                return None
+
+            async def count(self) -> int:
+                return 0
+
+        class _FakePage:
+            def __init__(self) -> None:
+                self.goto_calls = 0
+                self.closed = False
+
+            def on(self, event: str, handler: object) -> None:
+                self._handler = handler
+
+            async def goto(self, url: str, **_: object) -> None:
+                self.goto_calls += 1
+                raise TimeoutError("Page.goto: Timeout 25000ms exceeded.")
+
+            def get_by_role(self, *_: object, **__: object) -> _FakeGraphLocator:
+                return _FakeGraphLocator()
+
+            async def close(self) -> None:
+                self.closed = True
+
+        class _FakeContext:
+            def __init__(self) -> None:
+                self.page = _FakePage()
+
+            async def new_page(self) -> _FakePage:
+                return self.page
+
+        ctx = _FakeContext()
+        candidates = asyncio.run(
+            discover_cheapest_dates_6m(ctx, ROUTE_BY_CODE["NRT-ICN"], date(2026, 12, 1), top_k=2)
+        )
+        self.assertEqual(len(candidates), 2)
+        self.assertEqual(ctx.page.goto_calls, 3)
+        self.assertTrue(ctx.page.closed)
+
 
 if __name__ == "__main__":
     unittest.main()
